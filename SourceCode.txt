@@ -1,0 +1,380 @@
+using System;
+using System.IO;
+using System.Net.Http;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using Microsoft.Win32;
+using System.Diagnostics;
+using System.Threading;
+using System.Windows.Forms;
+using System.Drawing;
+
+class Program
+{
+    static DateTime lastExplorerOpen = DateTime.MinValue;
+    static NotifyIcon notifyIcon = new NotifyIcon();
+    class Config
+    {
+        public string BotToken { get; set; } = "";
+        public string ChatId { get; set; } = "";
+    }
+
+    static string botToken = "";
+
+    static List<string> chatIds = new();
+
+    static string configFolder =
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "AutoDataTransfer");
+
+    static string configFile =
+        Path.Combine(configFolder, "config.json");
+    
+    static string offsetFile =
+    Path.Combine(configFolder, "offset.txt");
+
+    static int offset = 0;
+
+    static HttpClient client = new HttpClient();
+
+    [STAThread]
+    static async Task Main(string[] args)
+    {
+        AddToStartup();
+        LoadOrCreateConfig();
+        notifyIcon.Icon = Icon.ExtractAssociatedIcon(
+    @"C:\Windows\explorer.exe");
+        notifyIcon.Visible = true;
+        notifyIcon.Text = "AutoDataTransfer";
+        if (File.Exists(offsetFile))
+        {
+            int.TryParse(File.ReadAllText(offsetFile), out offset);
+        }
+        // Rechtsklick send
+        if (args.Length > 0)
+        {
+            await SendToTelegram(args[0]);
+            return;
+        }
+
+        // nur 1x registry check (optional safe)
+        using (var key = Registry.CurrentUser.OpenSubKey(
+    @"Software\Classes\*\shell\An Telegram senden"))
+        {
+            if (key == null)
+                InstallContextMenu();
+        }
+
+        string downloadPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Downloads"
+        );
+
+        Directory.CreateDirectory(downloadPath);
+
+        while (true)
+        {
+            try
+            {
+                string url = $"https://api.telegram.org/bot{botToken}/getUpdates?offset={offset}&timeout=60";
+                string res = await client.GetStringAsync(url);
+
+                var json = JsonDocument.Parse(res);
+                var results = json.RootElement.GetProperty("result");
+
+                foreach (var update in results.EnumerateArray())
+                {
+                    offset = update.GetProperty("update_id").GetInt32() + 1;
+                    File.WriteAllText(offsetFile, offset.ToString());
+
+                    if (!update.TryGetProperty("message", out var msg))
+                        continue;
+
+                   
+
+                    
+                    if (msg.TryGetProperty("text", out var text))
+                    {
+                        string t = text.GetString() ?? "";
+
+                        Thread thread = new Thread(() =>
+                        {
+                            Clipboard.SetText(t);
+                        });
+
+                        thread.SetApartmentState(ApartmentState.STA);
+                        thread.Start();
+                        thread.Join();
+
+                        ShowNotificationLimited("Text erhalten");
+                    }
+
+                    
+                    if (msg.TryGetProperty("document", out var doc))
+                    {
+                        await DownloadFile(doc, downloadPath);
+                        ShowNotificationLimited("Datei erhalten");
+                    }
+
+                    
+                    if (msg.TryGetProperty("photo", out var photos))
+                    {
+                        await DownloadPhoto(photos, downloadPath);
+                        ShowNotificationLimited("Bild erhalten");
+                    }
+
+
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    ex.ToString(),
+                    "AutoDataTransfer Error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+
+
+            await Task.Delay(1000);
+        }
+    }
+
+    static void ShowNotification(string text)
+    {
+        notifyIcon.ShowBalloonTip(
+            3000,
+            "AutoDataTransfer",
+            text,
+            ToolTipIcon.Info);
+    }
+
+    static void AddToStartup()
+    {
+        string exePath = Process.GetCurrentProcess().MainModule.FileName;
+
+        using RegistryKey key = Registry.CurrentUser.OpenSubKey(
+            @"Software\Microsoft\Windows\CurrentVersion\Run",
+            true);
+
+        object existing = key.GetValue("AutoDataTransfer");
+
+        if ((string?)existing != exePath)
+        {
+            key.SetValue("AutoDataTransfer", exePath);
+        }
+    }
+
+    static void LoadOrCreateConfig()
+    {
+        Directory.CreateDirectory(configFolder);
+
+        if (!File.Exists(configFile))
+        {
+            File.WriteAllText(
+                configFile,
+    @"{
+  ""BotToken"": """",
+  ""ChatId"": """"
+}");
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = configFile,
+                UseShellExecute = true
+            });
+
+            Thread.Sleep(250);
+            Environment.Exit(0);
+        }
+
+        var loaded = JsonSerializer.Deserialize<Config>(
+            File.ReadAllText(configFile));
+
+        if (loaded == null)
+        {
+            MessageBox.Show(
+                "config.json ist beschädigt.",
+                "AutoDataTransfer",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = configFile,
+                UseShellExecute = true
+            });
+
+            Environment.Exit(0);
+        }
+
+
+        botToken = loaded.BotToken;
+
+        if (string.IsNullOrWhiteSpace(loaded.BotToken) ||
+            string.IsNullOrWhiteSpace(loaded.ChatId))
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = configFile,
+                UseShellExecute = true
+            });
+
+            MessageBox.Show(
+                "Bitte BotToken und ChatId in der config.json eintragen.",
+                "AutoDataTransfer",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+
+            Environment.Exit(0);
+        }
+
+        chatIds.Clear();
+
+        if (!string.IsNullOrWhiteSpace(loaded.ChatId))
+            chatIds.Add(loaded.ChatId);
+    }
+
+    static async Task DownloadFile(JsonElement doc, string path)
+    {
+        string fileId = doc.GetProperty("file_id").GetString();
+
+        string infoRes = await client.GetStringAsync(
+            $"https://api.telegram.org/bot{botToken}/getFile?file_id={fileId}");
+
+        string filePath = JsonDocument.Parse(infoRes)
+            .RootElement.GetProperty("result").GetProperty("file_path").GetString();
+
+        byte[] data = await client.GetByteArrayAsync(
+            $"https://api.telegram.org/file/bot{botToken}/{filePath}");
+
+        string originalName = doc.GetProperty("file_name").GetString() ?? "file";
+
+        string savePath = Path.Combine(path, originalName);
+        int counter = 1;
+
+        string baseName = Path.GetFileNameWithoutExtension(savePath);
+        string extension = Path.GetExtension(savePath);
+
+        while (File.Exists(savePath))
+        {
+            savePath = Path.Combine(
+                path,
+                $"{baseName} ({counter}){extension}");
+
+            counter++;
+        }
+
+        await File.WriteAllBytesAsync(savePath, data);
+        OpenExplorerLimited(savePath);
+    }
+
+    static DateTime lastNotification = DateTime.MinValue;
+
+    static void ShowNotificationLimited(string text)
+    {
+        if ((DateTime.Now - lastNotification).TotalSeconds < 25)
+            return;
+
+        lastNotification = DateTime.Now;
+
+        notifyIcon.ShowBalloonTip(
+            3000,
+            "AutoDataTransfer",
+            text,
+            ToolTipIcon.Info);
+    }
+
+    static async Task DownloadPhoto(JsonElement photos, string path)
+    {
+        var last = photos[photos.GetArrayLength() - 1];
+        string fileId = last.GetProperty("file_id").GetString();
+
+        string infoRes = await client.GetStringAsync(
+            $"https://api.telegram.org/bot{botToken}/getFile?file_id={fileId}");
+
+        string filePath = JsonDocument.Parse(infoRes)
+            .RootElement.GetProperty("result").GetProperty("file_path").GetString();
+
+        byte[] data = await client.GetByteArrayAsync(
+            $"https://api.telegram.org/file/bot{botToken}/{filePath}");
+
+        string savePath = Path.Combine(path, Path.GetFileName(filePath));
+
+        int counter = 1;
+
+        string baseName = Path.GetFileNameWithoutExtension(savePath);
+        string extension = Path.GetExtension(savePath);
+
+        while (File.Exists(savePath))
+        {
+            savePath = Path.Combine(
+                path,
+                $"{baseName} ({counter}){extension}");
+
+            counter++;
+        }
+
+        await File.WriteAllBytesAsync(savePath, data);
+        using var ms = new MemoryStream(data);
+        using var image = Image.FromStream(ms);
+
+        Image imgCopy = (Image)image.Clone();
+
+        Thread thread = new Thread(() =>
+        {
+            Clipboard.SetImage(imgCopy);
+        });
+
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+    }
+
+    static void OpenExplorerLimited(string savePath)
+    {
+        if ((DateTime.Now - lastExplorerOpen).TotalSeconds < 25)
+            return;
+
+        lastExplorerOpen = DateTime.Now;
+
+        Process.Start(
+            "explorer.exe",
+            $"/select,\"{savePath}\"");
+    }
+
+
+    static void InstallContextMenu()
+    {
+        string exePath = Process.GetCurrentProcess().MainModule.FileName;
+
+        using var key = Registry.CurrentUser.CreateSubKey(
+            @"Software\Classes\*\shell\An Telegram senden");
+
+        key.SetValue("", "An Telegram senden");
+
+        using var cmd = key.CreateSubKey("command");
+        cmd.SetValue("", $"\"{exePath}\" \"%1\"");
+    }
+
+    static async Task SendToTelegram(string filePath)
+    {
+        if (!File.Exists(filePath))
+            return;
+        byte[] bytes = File.ReadAllBytes(filePath);
+
+        foreach (var chatId in chatIds)
+        {
+            using var form = new MultipartFormDataContent();
+            form.Add(new StringContent(chatId), "chat_id");
+
+            form.Add(new ByteArrayContent(bytes), "document", Path.GetFileName(filePath));
+
+            await client.PostAsync(
+                $"https://api.telegram.org/bot{botToken}/sendDocument",
+                form);
+        }
+    }
+}
